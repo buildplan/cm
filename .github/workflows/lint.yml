@@ -2,13 +2,13 @@ name: Lint Checks
 
 on:
   push:
-    branches: [ "main", "dev" ]
+    branches: [ "main", "dev", dev-* ]
   pull_request:
-    branches: [ "main", "dev" ]
+    branches: [ "main", "dev", dev-* ]
 
 jobs:
   python:
-    name: Python (Ruff)
+    name: Python (Ruff & Tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -22,6 +22,8 @@ jobs:
         run: ruff check --output-format=github .
       - name: Format with Ruff
         run: ruff format --check .
+      - name: Run Unit Tests
+        run: python -m unittest discover -s tests -v
 
   frontend:
     name: Frontend (Biome & Prettier)
