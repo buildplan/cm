@@ -269,8 +269,8 @@ function customConfirm(title, message) {
 	return new Promise((resolve) => {
 		const modal = document.getElementById("confirm-modal");
 		const box = document.getElementById("confirm-modal-box");
-		document.getElementById("confirm-title").innerText = title;
-		document.getElementById("confirm-message").innerText = message;
+		document.getElementById("confirm-title").textContent = title;
+		document.getElementById("confirm-message").textContent = message;
 		modal.classList.remove("hidden");
 		modal.classList.add("flex");
 		requestAnimationFrame(() => {
@@ -367,14 +367,14 @@ async function refreshDashboard() {
 		const state = await stateRes.json();
 		if (statsRes.ok) {
 			const stats = await statsRes.json();
-			document.getElementById("stat-cpu").innerText = stats.cpu_load;
-			document.getElementById("stat-mem").innerText = stats.memory.percent;
-			document.getElementById("stat-mem-detail").innerText =
+			document.getElementById("stat-cpu").textContent = stats.cpu_load;
+			document.getElementById("stat-mem").textContent = stats.memory.percent;
+			document.getElementById("stat-mem-detail").textContent =
 				`${stats.memory.used} / ${stats.memory.total}`;
-			document.getElementById("stat-disk").innerText = stats.disk.percent;
-			document.getElementById("stat-disk-detail").innerText =
+			document.getElementById("stat-disk").textContent = stats.disk.percent;
+			document.getElementById("stat-disk-detail").textContent =
 				`${stats.disk.used} / ${stats.disk.size}`;
-			document.getElementById("stat-disk-fs").innerText = stats.disk.fs;
+			document.getElementById("stat-disk-fs").textContent = stats.disk.fs;
 		}
 		const issueMap = state.container_issues ?? {};
 		pendingUpdates = [];
@@ -458,7 +458,8 @@ async function refreshDashboard() {
 		const updateAllBtn = document.getElementById("update-all-btn");
 		if (pendingUpdates.length > 0) {
 			updateAllBtn.classList.remove("hidden");
-			document.getElementById("update-count").innerText = pendingUpdates.length;
+			document.getElementById("update-count").textContent =
+				pendingUpdates.length;
 		} else {
 			updateAllBtn.classList.add("hidden");
 		}
@@ -650,7 +651,7 @@ async function viewLogs(name) {
 	modal.classList.remove("hidden");
 	modal.classList.add("flex");
 	requestAnimationFrame(() => modal.classList.remove("opacity-0"));
-	document.getElementById("log-modal-title").innerText = `Logs: ${name}`;
+	document.getElementById("log-modal-title").textContent = `Logs: ${name}`;
 	document.getElementById("log-filter-input").value = "";
 
 	await refreshCurrentLogs();
@@ -661,7 +662,7 @@ async function refreshCurrentLogs() {
 	const contentBox = document.getElementById("log-modal-content");
 	const filterStr = document.getElementById("log-filter-input").value.trim();
 	if (!isFollowingLogs) {
-		contentBox.innerText = "Fetching logs...";
+		contentBox.textContent = "Fetching logs...";
 	}
 	try {
 		let url = `/api/container-logs/${currentLogContainer}`;
@@ -673,7 +674,7 @@ async function refreshCurrentLogs() {
 		contentBox.scrollTop = contentBox.scrollHeight;
 	} catch (_e) {
 		if (!isFollowingLogs) {
-			contentBox.innerText = "Error fetching logs from server.";
+			contentBox.textContent = "Error fetching logs from server.";
 		}
 	}
 }
@@ -710,7 +711,7 @@ function closeLogModal() {
 	setTimeout(() => {
 		modal.classList.add("hidden");
 		modal.classList.remove("flex");
-		document.getElementById("log-modal-content").innerText = "";
+		document.getElementById("log-modal-content").textContent = "";
 	}, 200);
 }
 
@@ -722,7 +723,7 @@ async function viewMetrics(name) {
 	modal.classList.remove("hidden");
 	modal.classList.add("flex");
 	requestAnimationFrame(() => modal.classList.remove("opacity-0"));
-	document.getElementById("metrics-modal-title").innerText =
+	document.getElementById("metrics-modal-title").textContent =
 		`Metrics: ${name} (Last 24h)`;
 
 	try {
@@ -962,7 +963,7 @@ async function loadConfigYaml() {
 
 async function saveConfig() {
 	const statusText = document.getElementById("config-save-status");
-	statusText.innerText = "⏳ Saving...";
+	statusText.textContent = "⏳ Saving...";
 	statusText.className = "text-sm font-medium text-yellow-400";
 
 	try {
@@ -1048,15 +1049,15 @@ async function saveConfig() {
 		}
 
 		if (res.ok) {
-			statusText.innerText = "";
+			statusText.textContent = "";
 			showToast("Configuration saved successfully!", "success");
 		} else {
 			const data = await res.json();
-			statusText.innerText = "";
+			statusText.textContent = "";
 			showToast(`Invalid configuration format: ${data.detail || ""}`, "error");
 		}
 	} catch {
-		statusText.innerText = "";
+		statusText.textContent = "";
 		showToast("Network error saving config.", "error");
 	}
 }
@@ -1065,7 +1066,7 @@ async function saveConfig() {
 
 async function loadAppLogs() {
 	const logBox = document.getElementById("app-logs-content");
-	logBox.innerText = "Loading logs...";
+	logBox.textContent = "Loading logs...";
 	try {
 		const res = await apiFetch("/api/logs");
 		const data = await res.json();
