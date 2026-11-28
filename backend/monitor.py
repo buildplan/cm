@@ -10,6 +10,16 @@ import yaml
 
 from backend.state import StateManager
 from backend.utils import MONITOR_EXCEPTIONS, log_event
+from backend.versioning import (
+    TAG_STRATEGIES,
+    get_latest_tag,
+    is_version_prefix_of,
+    parse_image_registry,
+    parse_tag,
+    parse_version,
+    resolve_update_strategy,
+    split_image_ref,
+)
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 CONFIG_F = DATA_DIR / "config.yml"
@@ -399,18 +409,21 @@ def get_docker_auth(registry, auth_cfg=None):
     return None
 
 
+def _parse_next_link(link_header: str, current_url: str) -> str | None:
+    if not link_header:
+        return None
+    m = re.search(r'<([^>]+)>\s*;[^,]*\brel="?next"?', link_header, re.IGNORECASE)
+    if not m:
+        return None
+    base = httpx.URL(current_url)
+    nxt = base.join(m.group(1))
+    if nxt.host != base.host:
+        return None
+    return str(nxt)
+
+
 def get_registry_tags(image_name, auth_cfg=None):
-    if ":" in image_name:
-        image_name = image_name.split(":")[0]
-    registry = "registry-1.docker.io"
-    repo = image_name
-    if "/" in image_name:
-        parts = image_name.split("/", 1)
-        if "." in parts[0] or ":" in parts[0] or parts[0] == "localhost":
-            registry = parts[0]
-            repo = parts[1]
-    else:
-        repo = f"library/{image_name}"
+    registry, repo, _ = parse_image_registry(image_name)
     url = f"https://{registry}/v2/"
     try:
         basic_auth = get_docker_auth(registry, auth_cfg)
@@ -438,30 +451,30 @@ def get_registry_tags(image_name, auth_cfg=None):
         if token:
             req_headers["Authorization"] = f"Bearer {token}"
 
-        tags_url = f"https://{registry}/v2/{repo}/tags/list"
-        resp = httpx.get(tags_url, headers=req_headers, timeout=10)
-        if resp.status_code == 200:
-            return resp.json().get("tags", [])
+        tags = []
+        next_url = f"https://{registry}/v2/{repo}/tags/list?n=1000"
+        visited = set()
+        max_pages = 30
+        while next_url and next_url not in visited and len(visited) < max_pages:
+            visited.add(next_url)
+            resp = httpx.get(next_url, headers=req_headers, timeout=10)
+            if resp.status_code == 400 and len(visited) == 1 and "?n=" in next_url:
+                fallback_url = f"https://{registry}/v2/{repo}/tags/list"
+                visited.add(fallback_url)
+                resp = httpx.get(fallback_url, headers=req_headers, timeout=10)
+                next_url = fallback_url
+            if resp.status_code != 200:
+                break
+            tags.extend(resp.json().get("tags") or [])
+            next_url = _parse_next_link(resp.headers.get("Link", ""), next_url)
+        return tags
     except Exception as e:  # noqa: BLE001
         print(f"Ignored error: {e}")
     return []
 
 
 def get_remote_digests(image_ref, architecture="amd64", os_name="linux", auth_cfg=None):
-    if ":" in image_ref:
-        image_name, tag = image_ref.rsplit(":", 1)
-    else:
-        image_name = image_ref
-        tag = "latest"
-    registry = "registry-1.docker.io"
-    repo = image_name
-    if "/" in image_name:
-        parts = image_name.split("/", 1)
-        if "." in parts[0] or ":" in parts[0] or parts[0] == "localhost":
-            registry = parts[0]
-            repo = parts[1]
-    else:
-        repo = f"library/{image_name}"
+    registry, repo, tag = parse_image_registry(image_ref)
     url = f"https://{registry}/v2/"
     digests = set()
     try:
@@ -514,31 +527,6 @@ def get_remote_digests(image_ref, architecture="amd64", os_name="linux", auth_cf
     return list(digests)
 
 
-def parse_version(tag):
-    m = re.search(r"^v?(\d+)\.(\d+)(?:\.(\d+))?", tag)
-    if m:
-        return [int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)]
-    return [-1, -1, -1]
-
-
-def get_latest_tag(tags, current_tag, strategy):
-    valid_tags = []
-    if strategy == "major-lock":
-        m = re.search(r"^v?(\d+)", current_tag)
-        if m:
-            major = m.group(1)
-            pattern = re.compile(rf"^v?{major}\.\d+(?:\.\d+)?$")
-            valid_tags = [t for t in tags if pattern.match(t)]
-    elif strategy == "semver":
-        pattern = re.compile(r"^v?\d+\.\d+(?:\.\d+)?$")
-        valid_tags = [t for t in tags if pattern.match(t)]
-
-    if not valid_tags:
-        return None
-    valid_tags.sort(key=parse_version)
-    return valid_tags[-1]
-
-
 class Monitor:
     def __init__(self, force=False, **kwargs):
         self.force = force
@@ -573,6 +561,40 @@ class Monitor:
                 self.on_update("state_changed", self.state)
         except Exception as e:  # noqa: BLE001
             log_event(f"Failed to save state: {e}", "ERROR")
+
+    def _get_local_and_remote_digests(
+        self, c, target_image_ref: str
+    ) -> tuple[list[str], list[str]]:
+        local_arch = c.image.attrs.get("Architecture", "amd64")
+        local_os = self.config.get("general", {}).get(
+            "os_override"
+        ) or c.image.attrs.get("Os", "linux")
+
+        local_digests = []
+        repo_digests = c.image.attrs.get("RepoDigests", [])
+        if repo_digests:
+            local_digests = [rd.split("@")[-1] for rd in repo_digests]
+
+        try:
+            reg_data = self.client.images.get_registry_data(target_image_ref)
+            remote_digest = reg_data.id
+        except MONITOR_EXCEPTIONS:
+            remote_digest = None
+
+        remote_digests = []
+        if remote_digest:
+            remote_digests.append(remote_digest)
+
+        http_digests = get_remote_digests(
+            target_image_ref,
+            local_arch,
+            local_os,
+            self.config.get("auth", {}),
+        )
+        if http_digests:
+            remote_digests.extend(http_digests)
+
+        return local_digests, list(set(remote_digests))
 
     def run(self):
         if self.on_update:
@@ -764,7 +786,12 @@ class Monitor:
             try:
                 image_tags = c.image.tags
                 if image_tags and name not in exclude_updates:
-                    image_ref = image_tags[0]
+                    configured_image = c.attrs.get("Config", {}).get("Image", "")
+                    image_ref = (
+                        configured_image
+                        if configured_image in image_tags
+                        else image_tags[0]
+                    )
                     cache_key = image_ref.replace("/", "_").replace(":", "_")
                     cached = self.state["updates"].get(cache_key)
                     cache_hours = int(
@@ -784,23 +811,16 @@ class Monitor:
                         if cached.get("data", {}).get("exit_code") == 100:
                             issues.append(f"Updates: {cached['data']['message']}")
                     else:
-                        current_tag = "latest"
-                        if ":" in image_ref:
-                            current_tag = image_ref.split(":")[-1]
-
-                        strategy = (
-                            self.config.get("containers", {})
-                            .get("update_strategies", {})
-                            .get(image_ref, "")
+                        image_repo, current_tag = split_image_ref(image_ref)
+                        update_strategies = self.config.get("containers", {}).get(
+                            "update_strategies", {}
                         )
-                        if not strategy:
-                            strategy = (
-                                self.config.get("containers", {})
-                                .get("update_strategies", {})
-                                .get(name, "digest")
-                            )
+                        strategy = resolve_update_strategy(
+                            update_strategies, image_ref, name
+                        )
 
-                        if strategy in ["semver", "major-lock"]:
+                        update_msg = None
+                        if strategy in TAG_STRATEGIES:
                             log_event(
                                 f"[{name}] Checking remote tags for {image_ref} (Strategy: {strategy})",
                                 "DEBUG",
@@ -809,82 +829,64 @@ class Monitor:
                                 image_ref, self.config.get("auth", {})
                             )
                             latest = get_latest_tag(tags, current_tag, strategy)
+                            cur_parsed = parse_tag(current_tag)
+
                             if (
                                 latest
                                 and latest != current_tag
                                 and parse_version(latest) > parse_version(current_tag)
                             ):
-                                msg = f"Update available: {latest}"
-                                log_event(
-                                    f"[{name}] UPDATE FOUND: {latest} (Current: {current_tag})",
-                                    "INFO",
+                                if is_version_prefix_of(current_tag, latest):
+                                    local_digests, remote_digests = (
+                                        self._get_local_and_remote_digests(
+                                            c, f"{image_repo}:{latest}"
+                                        )
+                                    )
+                                    if (
+                                        local_digests
+                                        and remote_digests
+                                        and any(
+                                            rd in local_digests for rd in remote_digests
+                                        )
+                                    ):
+                                        update_msg = None
+                                    else:
+                                        update_msg = f"Update available: {latest}"
+                                else:
+                                    update_msg = f"Update available: {latest}"
+                            elif (
+                                cur_parsed
+                                and (latest is None or latest == current_tag)
+                                and (
+                                    (
+                                        strategy == "major-lock"
+                                        and len(cur_parsed.version) == 1
+                                    )
+                                    or (
+                                        strategy == "minor-lock"
+                                        and len(cur_parsed.version) <= 2
+                                    )
                                 )
-                                self.state["updates"][cache_key] = {
-                                    "key": cache_key,
-                                    "image_ref": image_ref,
-                                    "data": {
-                                        "message": msg,
-                                        "exit_code": 100,
-                                        "timestamp": int(time.time()),
-                                    },
-                                }
-                                issues.append(f"Updates: {msg}")
+                            ):
+                                local_digests, remote_digests = (
+                                    self._get_local_and_remote_digests(c, image_ref)
+                                )
                                 if (
-                                    (au_enabled and (current_tag in au_tags))
-                                    and (not au_exclude or name not in au_exclude)
-                                    and (not au_include or name in au_include)
+                                    local_digests
+                                    and remote_digests
+                                    and not any(
+                                        rd in local_digests for rd in remote_digests
+                                    )
                                 ):
-                                    containers_to_auto_update.append(name)
-                            else:
-                                self.state["updates"][cache_key] = {
-                                    "key": cache_key,
-                                    "image_ref": image_ref,
-                                    "data": {
-                                        "message": "Up to date",
-                                        "exit_code": 0,
-                                        "timestamp": int(time.time()),
-                                    },
-                                }
+                                    update_msg = "Update available"
                         else:
                             log_event(
                                 f"[{name}] Checking remote digest for {image_ref} (Strategy: digest)",
                                 "DEBUG",
                             )
-                            local_arch = c.image.attrs.get("Architecture", "amd64")
-                            local_os = self.config.get("general", {}).get(
-                                "os_override"
-                            ) or c.image.attrs.get("Os", "linux")
-
-                            local_digests = []
-                            repo_digests = c.image.attrs.get("RepoDigests", [])
-                            if repo_digests:
-                                local_digests = [
-                                    rd.split("@")[-1] for rd in repo_digests
-                                ]
-
-                            try:
-                                reg_data = self.client.images.get_registry_data(
-                                    image_ref
-                                )
-                                remote_digest = reg_data.id
-                            except MONITOR_EXCEPTIONS:
-                                remote_digest = None
-
-                            remote_digests = []
-                            if remote_digest:
-                                remote_digests.append(remote_digest)
-
-                            http_digests = get_remote_digests(
-                                image_ref,
-                                local_arch,
-                                local_os,
-                                self.config.get("auth", {}),
+                            local_digests, remote_digests = (
+                                self._get_local_and_remote_digests(c, image_ref)
                             )
-                            if http_digests:
-                                remote_digests.extend(http_digests)
-
-                            remote_digests = list(set(remote_digests))
-
                             if (
                                 local_digests
                                 and remote_digests
@@ -892,37 +894,39 @@ class Monitor:
                                     rd in local_digests for rd in remote_digests
                                 )
                             ):
-                                msg = "Update available"
-                                log_event(
-                                    f"[{name}] UPDATE FOUND: New digest available for {image_ref}",
-                                    "INFO",
-                                )
-                                self.state["updates"][cache_key] = {
-                                    "key": cache_key,
-                                    "image_ref": image_ref,
-                                    "data": {
-                                        "message": msg,
-                                        "exit_code": 100,
-                                        "timestamp": int(time.time()),
-                                    },
-                                }
-                                issues.append(f"Updates: {msg}")
-                                if (
-                                    (au_enabled and (current_tag in au_tags))
-                                    and (not au_exclude or name not in au_exclude)
-                                    and (not au_include or name in au_include)
-                                ):
-                                    containers_to_auto_update.append(name)
-                            else:
-                                self.state["updates"][cache_key] = {
-                                    "key": cache_key,
-                                    "image_ref": image_ref,
-                                    "data": {
-                                        "message": "Up to date",
-                                        "exit_code": 0,
-                                        "timestamp": int(time.time()),
-                                    },
-                                }
+                                update_msg = "Update available"
+
+                        if update_msg:
+                            log_event(
+                                f"[{name}] UPDATE FOUND: {update_msg} for {image_ref} (Current: {current_tag})",
+                                "INFO",
+                            )
+                            self.state["updates"][cache_key] = {
+                                "key": cache_key,
+                                "image_ref": image_ref,
+                                "data": {
+                                    "message": update_msg,
+                                    "exit_code": 100,
+                                    "timestamp": int(time.time()),
+                                },
+                            }
+                            issues.append(f"Updates: {update_msg}")
+                            if (
+                                (au_enabled and (current_tag in au_tags))
+                                and (not au_exclude or name not in au_exclude)
+                                and (not au_include or name in au_include)
+                            ):
+                                containers_to_auto_update.append(name)
+                        else:
+                            self.state["updates"][cache_key] = {
+                                "key": cache_key,
+                                "image_ref": image_ref,
+                                "data": {
+                                    "message": "Up to date",
+                                    "exit_code": 0,
+                                    "timestamp": int(time.time()),
+                                },
+                            }
             except Exception as e:  # noqa: BLE001
                 print(f"Ignored error: {e}")
 
